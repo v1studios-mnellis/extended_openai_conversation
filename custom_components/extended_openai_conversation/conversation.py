@@ -541,7 +541,10 @@ class ExtendedOpenAIAgentEntity(
                 chat_log,
             )
         if choice.finish_reason == "length":
-            raise TokenLengthExceededError(response.usage.completion_tokens)
+            # usage is missing if the server ignored stream_options.
+            raise TokenLengthExceededError(
+                response.usage.completion_tokens if response.usage else max_tokens
+            )
 
         return OpenAIQueryResponse(response=response, message=message)
 
