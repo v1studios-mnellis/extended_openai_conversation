@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any, Literal
 
 from openai._exceptions import OpenAIError
@@ -76,6 +77,115 @@ from .helpers import get_function_executor
 _LOGGER = logging.getLogger(__name__)
 
 
+class StreamedResponse:
+    """Accumulate chat completion chunks into the response they replace."""
+
+    def __init__(self) -> None:
+        """Initialize the accumulator."""
+        self.id: str | None = None
+        self.created: int | None = None
+        self.model: str | None = None
+        self.content: list[str] = []
+        self.function_call_name = ""
+        self.function_call_arguments = ""
+        self.tool_calls: dict[int, dict[str, Any]] = {}
+        self.usage = None
+        self.finish_reason: str | None = None
+
+    def apply(self, chunk) -> list[str]:
+        """Accumulate one chunk and return its content fragments."""
+        if self.id is None:
+            self.id = chunk.id
+            self.created = chunk.created
+            self.model = chunk.model
+
+        # A usage-only chunk arrives last when include_usage is requested.
+        if chunk.usage is not None:
+            self.usage = chunk.usage
+
+        if not chunk.choices:
+            return []
+
+        choice = chunk.choices[0]
+        if choice.finish_reason is not None:
+            self.finish_reason = choice.finish_reason
+
+        delta = choice.delta
+        fragments: list[str] = []
+        if delta.content:
+            self.content.append(delta.content)
+            fragments.append(delta.content)
+
+        if delta.function_call is not None:
+            self.function_call_name += delta.function_call.name or ""
+            self.function_call_arguments += delta.function_call.arguments or ""
+
+        # Tool call arguments arrive as fragments that share a tool call index.
+        for fragment in delta.tool_calls or []:
+            tool_call = self.tool_calls.setdefault(
+                fragment.index,
+                {
+                    "id": fragment.id or "",
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                },
+            )
+            tool_call["function"]["name"] += fragment.function.name or ""
+            tool_call["function"]["arguments"] += fragment.function.arguments or ""
+
+        return fragments
+
+    def build(self) -> ChatCompletion:
+        """Rebuild the response the rest of this module reads."""
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(self.content) or None,
+        }
+        if self.function_call_name or self.function_call_arguments:
+            message["function_call"] = {
+                "name": self.function_call_name,
+                "arguments": self.function_call_arguments,
+            }
+        if self.tool_calls:
+            message["tool_calls"] = [
+                self.tool_calls[index] for index in sorted(self.tool_calls)
+            ]
+        response: dict[str, Any] = {
+            "id": self.id,
+            "object": "chat.completion",
+            "created": self.created,
+            "model": self.model,
+            "choices": [
+                {"index": 0, "finish_reason": self.finish_reason, "message": message}
+            ],
+        }
+        if self.usage is not None:
+            response["usage"] = self.usage.model_dump()
+        return ChatCompletion.model_validate(response)
+
+
+async def _async_transform_stream(
+    stream: AsyncIterable[Any],
+    streamed_response: StreamedResponse,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Forward text deltas to the chat log while accumulating the response.
+
+    A role delta starts each round, which makes the pipeline put a space between
+    the rounds instead of running them together in the TTS stream.
+
+    No tool_calls delta is emitted: the pipeline starts streaming TTS once it
+    has seen text and then a tool call, and this integration runs the tools
+    itself. Such a delta would put a short preamble on the TTS stream as if it
+    were the answer. Without one, streaming only starts once the turn has
+    produced more than STREAM_RESPONSE_CHARS of text, so a turn that stays under
+    it is spoken once, from the final response, at intent-end.
+    """
+    yield {"role": "assistant"}
+    async for chunk in stream:
+        for content in streamed_response.apply(chunk):
+            yield {"content": content}
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ExtendedOpenAIConfigEntry,
@@ -100,6 +210,7 @@ class ExtendedOpenAIAgentEntity(
     _attr_has_entity_name = True
     _attr_name = None
     _attr_supported_features = ConversationEntityFeature.CONTROL
+    _attr_supports_streaming = True
 
     def __init__(
         self,
@@ -252,7 +363,9 @@ class ExtendedOpenAIAgentEntity(
         messages.append(user_message)
 
         try:
-            query_response = await self.query(user_input, messages, exposed_entities, 0)
+            query_response = await self.query(
+                user_input, messages, exposed_entities, 0, chat_log
+            )
         except OpenAIError as err:
             _LOGGER.error(err)
             intent_response = intent.IntentResponse(language=user_input.language)
@@ -413,6 +526,7 @@ class ExtendedOpenAIAgentEntity(
         messages,
         exposed_entities,
         n_requests,
+        chat_log: ChatLog,
     ) -> OpenAIQueryResponse:
         """Process a sentence."""
         model = self.options.get(CONF_CHAT_MODEL, DEFAULT_CHAT_MODEL)
@@ -452,7 +566,7 @@ class ExtendedOpenAIAgentEntity(
         )
         token_kwargs = {"max_completion_tokens": max_tokens} if use_new_token_param else {"max_tokens": max_tokens}
 
-        response = await self.client.chat.completions.create(
+        stream = await self.client.chat.completions.create(
             model=model,
             messages=messages,
             top_p=top_p,
@@ -460,7 +574,19 @@ class ExtendedOpenAIAgentEntity(
             user=user_input.conversation_id,
             **token_kwargs,
             **tool_kwargs,
+            stream=True,
+            stream_options={"include_usage": True},
         )
+
+        # Rebuild the response from the chunks, handing the text deltas to the
+        # chat log as they arrive so the pipeline emits intent-progress events
+        # and can start TTS before the answer is complete.
+        streamed_response = StreamedResponse()
+        async for _content in chat_log.async_add_delta_content_stream(
+            self.entity_id, _async_transform_stream(stream, streamed_response)
+        ):
+            pass
+        response = streamed_response.build()
 
         _LOGGER.info("Response %s", json.dumps(response.model_dump(exclude_none=True)))
 
@@ -474,7 +600,12 @@ class ExtendedOpenAIAgentEntity(
             choice.finish_reason == "stop" and choice.message.function_call is not None
         ):
             return await self.execute_function_call(
-                user_input, messages, message, exposed_entities, n_requests + 1
+                user_input,
+                messages,
+                message,
+                exposed_entities,
+                n_requests + 1,
+                chat_log,
             )
         # Some OpenAI servers returns tool_calls=[] on normal "stop" completions.
         # Only enter tool execution when tool_calls is present AND non-empty.
@@ -482,10 +613,18 @@ class ExtendedOpenAIAgentEntity(
             choice.finish_reason == "tool_calls" or choice.finish_reason == "stop"
         ):
             return await self.execute_tool_calls(
-                user_input, messages, message, exposed_entities, n_requests + 1
+                user_input,
+                messages,
+                message,
+                exposed_entities,
+                n_requests + 1,
+                chat_log,
             )
         if choice.finish_reason == "length":
-            raise TokenLengthExceededError(response.usage.completion_tokens)
+            # usage is missing if the server ignored stream_options.
+            raise TokenLengthExceededError(
+                response.usage.completion_tokens if response.usage else max_tokens
+            )
 
         return OpenAIQueryResponse(response=response, message=message)
 
@@ -496,6 +635,7 @@ class ExtendedOpenAIAgentEntity(
         message: ChatCompletionMessage,
         exposed_entities,
         n_requests,
+        chat_log: ChatLog,
     ) -> OpenAIQueryResponse:
         function_name = message.function_call.name
         function = next(
@@ -510,6 +650,7 @@ class ExtendedOpenAIAgentEntity(
                 exposed_entities,
                 n_requests,
                 function,
+                chat_log,
             )
         raise FunctionNotFound(function_name)
 
@@ -521,6 +662,7 @@ class ExtendedOpenAIAgentEntity(
         exposed_entities,
         n_requests,
         functionSpec,
+        chat_log: ChatLog,
     ) -> OpenAIQueryResponse:
         function = functionSpec["function"]
         function_executor = get_function_executor(function["type"])
@@ -556,7 +698,9 @@ class ExtendedOpenAIAgentEntity(
                 "content": str(result),
             }
         )
-        return await self.query(user_input, messages, exposed_entities, n_requests)
+        return await self.query(
+            user_input, messages, exposed_entities, n_requests, chat_log
+        )
 
     async def execute_tool_calls(
         self,
@@ -565,6 +709,7 @@ class ExtendedOpenAIAgentEntity(
         message: ChatCompletionMessage,
         exposed_entities,
         n_requests,
+        chat_log: ChatLog,
     ) -> OpenAIQueryResponse:
         messages.append(message.model_dump(exclude_none=True))
         for tool in message.tool_calls:
@@ -591,7 +736,9 @@ class ExtendedOpenAIAgentEntity(
                 )
             else:
                 raise FunctionNotFound(function_name)
-        return await self.query(user_input, messages, exposed_entities, n_requests)
+        return await self.query(
+            user_input, messages, exposed_entities, n_requests, chat_log
+        )
 
     async def execute_tool_function(
         self,
