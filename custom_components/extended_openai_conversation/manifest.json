@@ -9,6 +9,7 @@
     "conversation",
     "energy",
     "history",
+    "media_player",
     "recorder",
     "rest",
     "scrape"
