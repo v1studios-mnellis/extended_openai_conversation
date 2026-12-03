@@ -13,6 +13,7 @@ import yaml
 
 from homeassistant.components import conversation
 from homeassistant.components.conversation import (
+    AssistantContent,
     ChatLog,
     ConversationEntity,
     ConversationEntityFeature,
@@ -20,7 +21,9 @@ from homeassistant.components.conversation import (
     ConversationResult,
     async_get_chat_log,
 )
+from homeassistant.components.conversation.agent_manager import get_agent_manager
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
+from homeassistant.components.media_player.const import INTENT_MEDIA_SEARCH_AND_PLAY
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.const import ATTR_NAME, MATCH_ALL
 from homeassistant.core import HomeAssistant
@@ -133,7 +136,84 @@ class ExtendedOpenAIAgentEntity(
             async_get_chat_session(self.hass, user_input.conversation_id) as session,
             async_get_chat_log(self.hass, session, user_input) as chat_log,
         ):
+            if (
+                local := await self._async_answer_locally(user_input, chat_log)
+            ) is not None:
+                return local
             return await self._async_handle_message(user_input, chat_log)
+
+    async def _async_answer_locally(
+        self,
+        user_input: ConversationInput,
+        chat_log: ChatLog,
+    ) -> ConversationResult | None:
+        """Answer from Home Assistant's own sentence matcher, before the model.
+
+        The pipeline's local stage (`prefer_local_intents`) discards two kinds of
+        match before an agent is called, because this entity holds CONTROL: a
+        `HassGetState` match (`assist_pipeline/default_pipeline.py`, its local
+        fallback filter and the branch that installs it), and any match that
+        resolves to `NO_INTENT_MATCH` or `NO_VALID_TARGETS`
+        (`conversation/default_agent.py`, `async_handle_intents`). Both then cost a
+        model call: measured 2026-12-02 on the `Hermes voice` pipeline, a house-state
+        question took 495-2267 ms and an unresolved control target 594-695 ms, where
+        the same phrases answered locally take 5-13 ms with one wording instead of
+        three.
+
+        This calls only what the pipeline already called - strict recognition against
+        exposed entities, then the same processing step, so the wording is Home
+        Assistant's own - and keeps the response instead of discarding it. It adds no
+        behaviour: `NO_INTENT_MATCH` still falls through to the model as before, and
+        media search is left to the model deliberately, which is why the filter above
+        drops it.
+
+        It applies to every caller of this agent, not only to the pipeline: on a
+        pipeline with `prefer_local_intents` off, a strict local match now answers here
+        instead of reaching the model. Any failure falls through to the model, so a
+        core change cannot turn a voice turn into an error.
+        """
+        try:
+            return await self._async_local_intent_result(user_input, chat_log)
+        except Exception:  # noqa: BLE001 - the model must answer if the probe breaks
+            _LOGGER.exception(
+                "Local intent probe failed for %r; falling back to the model",
+                user_input.text,
+            )
+            return None
+
+    async def _async_local_intent_result(
+        self,
+        user_input: ConversationInput,
+        chat_log: ChatLog,
+    ) -> ConversationResult | None:
+        """Strict local match, processed and kept; see _async_answer_locally."""
+        default_agent = get_agent_manager(self.hass).default_agent
+        if default_agent is None:
+            return None
+        result = await default_agent.async_recognize_intent(
+            user_input, strict_intents_only=True
+        )
+        if result is None or result.intent.name == INTENT_MEDIA_SEARCH_AND_PLAY:
+            return None
+        response = await default_agent._async_process_intent_result(  # noqa: SLF001
+            result, user_input, chat_log, discard_match_errors=False
+        )
+        if response.error_code is intent.IntentResponseErrorCode.NO_INTENT_MATCH:
+            return None
+        _LOGGER.debug(
+            "Answered %r locally with %s, no model call",
+            user_input.text,
+            result.intent.name,
+        )
+        chat_log.async_add_assistant_content_without_tools(
+            AssistantContent(
+                agent_id=user_input.agent_id,
+                content=response.speech.get("plain", {}).get("speech", ""),
+            )
+        )
+        return ConversationResult(
+            response=response, conversation_id=chat_log.conversation_id
+        )
 
     async def _async_handle_message(
         self,
