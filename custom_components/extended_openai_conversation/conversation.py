@@ -195,6 +195,8 @@ class ExtendedOpenAIAgentEntity(
         )
         if result is None or result.intent.name == INTENT_MEDIA_SEARCH_AND_PLAY:
             return None
+        if self._is_unmatched_person_zone_query(result):
+            return None
         response = await default_agent._async_process_intent_result(  # noqa: SLF001
             result, user_input, chat_log, discard_match_errors=False
         )
@@ -214,6 +216,37 @@ class ExtendedOpenAIAgentEntity(
         return ConversationResult(
             response=response, conversation_id=chat_log.conversation_id
         )
+
+    def _is_unmatched_person_zone_query(self, result: Any) -> bool:
+        """Skip HassGetState person queries that steal 'who is ...' questions.
+
+        HA's built-in ``who is [<in>] [<the>] {zone:state}`` template treats
+        ``{zone}`` as a wildcard, so general questions like "Who is the
+        President of the United States?" match ``HassGetState(domain="person")``
+        and answer "Not any" (or ``NO_VALID_TARGETS`` when no person is
+        exposed) instead of reaching the model. Only keep the match local when
+        at least one person is exposed and the state slot is a real zone.
+        """
+        if result.intent.name != intent.INTENT_GET_STATE:
+            return False
+        entities = getattr(result, "entities", None) or {}
+        domain_entity = entities.get("domain")
+        if domain_entity is None or domain_entity.value != "person":
+            return False
+        has_exposed_person = any(
+            async_should_expose(self.hass, conversation.DOMAIN, entity_id)
+            for entity_id in self.hass.states.async_entity_ids("person")
+        )
+        if not has_exposed_person:
+            return True
+        state_entity = entities.get("state")
+        if state_entity is None or not isinstance(state_entity.value, str):
+            return False
+        known_zones = {"home", "not_home", "away"}
+        for zone_state in self.hass.states.async_all("zone"):
+            known_zones.add(zone_state.object_id.casefold())
+            known_zones.add(zone_state.name.casefold())
+        return state_entity.value.casefold() not in known_zones
 
     async def _async_handle_message(
         self,
