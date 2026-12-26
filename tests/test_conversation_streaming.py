@@ -1,4 +1,4 @@
-"""Unit tests for streaming in the Extended OpenAI Conversation agent.
+"""Unit tests for streaming and the local-intent probe in the Extended OpenAI Conversation agent.
 
 Run with: python3 tests/test_conversation_streaming.py
 
@@ -19,6 +19,10 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal, Union, get_args, get_origin
 
 REPO = Path(__file__).resolve().parent.parent
+
+# The fake get_agent_manager() hands this out, so tests can set the "default
+# agent" the local-intent probe runs against.
+_DEFAULT_AGENT_HOLDER: dict[str, Any] = {}
 
 # --------------------------------------------------------------------------
 # A schema-checking stand-in for the pydantic models of the openai package.
@@ -251,6 +255,28 @@ def install_stubs() -> None:
         "AbstractConversationAgent", (), {}
     )
     ha_conversation.async_get_chat_log = lambda hass, session, user_input: None
+
+    class AssistantContent:
+        def __init__(self, agent_id=None, content=None, tool_calls=None):
+            self.agent_id = agent_id
+            self.content = content
+            self.tool_calls = tool_calls or []
+
+    ha_conversation.AssistantContent = AssistantContent
+    ha_agent_manager = types.ModuleType(
+        "homeassistant.components.conversation.agent_manager"
+    )
+    ha_agent_manager.get_agent_manager = lambda hass: types.SimpleNamespace(
+        default_agent=_DEFAULT_AGENT_HOLDER.get("default_agent")
+    )
+    ha_conversation.agent_manager = ha_agent_manager
+    ha_media_player = types.ModuleType("homeassistant.components.media_player")
+    ha_media_player.__path__ = []
+    ha_media_player_const = types.ModuleType(
+        "homeassistant.components.media_player.const"
+    )
+    ha_media_player_const.INTENT_MEDIA_SEARCH_AND_PLAY = "HassMediaSearchAndPlay"
+    ha_media_player.const = ha_media_player_const
     ha_homeassistant = types.ModuleType("homeassistant.components.homeassistant")
     ha_homeassistant.__path__ = []
     ha_exposed = types.ModuleType(
@@ -279,7 +305,12 @@ def install_stubs() -> None:
     )
     ha_intent = types.ModuleType("homeassistant.helpers.intent")
     ha_intent.IntentResponse = IntentResponse
-    ha_intent.IntentResponseErrorCode = types.SimpleNamespace(UNKNOWN="unknown")
+    ha_intent.IntentResponseErrorCode = types.SimpleNamespace(
+        UNKNOWN="unknown",
+        NO_INTENT_MATCH="no_intent_match",
+        NO_VALID_TARGETS="no_valid_targets",
+    )
+    ha_intent.INTENT_GET_STATE = "HassGetState"
     ha_helpers.intent = ha_intent
     ha_template = types.ModuleType("homeassistant.helpers.template")
     ha_template.Template = Template
@@ -310,7 +341,10 @@ def install_stubs() -> None:
             "homeassistant": ha,
             "homeassistant.components": ha_components,
             "homeassistant.components.conversation": ha_conversation,
+            "homeassistant.components.conversation.agent_manager": ha_agent_manager,
             "homeassistant.components.homeassistant": ha_homeassistant,
+            "homeassistant.components.media_player": ha_media_player,
+            "homeassistant.components.media_player.const": ha_media_player_const,
             "homeassistant.components.homeassistant.exposed_entities": ha_exposed,
             "homeassistant.config_entries": ha_config_entries,
             "homeassistant.const": ha_const,
@@ -445,6 +479,10 @@ class FakeChatLog:
         self.agent_ids = []
         self.deltas = []
         self.messages = []
+        self.assistant_contents = []
+
+    def async_add_assistant_content_without_tools(self, content):
+        self.assistant_contents.append(content)
 
     async def async_add_delta_content_stream(self, agent_id, stream):
         """Mimic Home Assistant's own accumulation of the deltas."""
@@ -481,6 +519,7 @@ def user_input(text_=None):
         conversation_id=None,
         context=types.SimpleNamespace(user_id=None),
         device_id=None,
+        agent_id="conversation.extended_openai_conversation_3",
         language="en",
     )
 
@@ -758,6 +797,151 @@ def test_usage_triggers_truncation():
     print("ok - usage above the threshold triggers truncate_message_history")
 
 
+# --------------------------------------------------------------------------
+# Local-intent probe (HA 2026.12 API shapes; regression for 2026-12-25).
+# --------------------------------------------------------------------------
+
+
+class ProbeResponse:
+    """The slice of IntentResponse the probe reads: speech dict + error_code."""
+
+    def __init__(self, speech=None, error_code=None):
+        self.speech = {"plain": {"speech": speech}} if speech is not None else {}
+        self.error_code = error_code
+
+
+class FakeDefaultAgent:
+    """The HA 2026.12 DefaultAgent surface the probe calls (plural, ranked)."""
+
+    def __init__(self, results, response):
+        self._results = results
+        self._response = response
+        self.strict_seen = None
+        self.processed = []
+
+    async def async_recognize_intents(self, user_input, strict_intents_only=False):
+        self.strict_seen = strict_intents_only
+        return list(self._results)
+
+    async def _async_process_intent_results(
+        self, results, user_input, chat_log, *, discard_no_targets=False
+    ):
+        self.processed.append((list(results), discard_no_targets))
+        return self._response
+
+
+class OldApiDefaultAgent:
+    """HA 2026.11's singular API. The probe must not call it on HA 2026.12;
+    if it does, the AttributeError must degrade to the model, not an error."""
+
+    def __init__(self, result, response):
+        self._result = result
+        self._response = response
+
+    async def async_recognize_intent(self, user_input, strict_intents_only=False):
+        return self._result
+
+    async def _async_process_intent_result(
+        self, result, user_input, chat_log, *, discard_match_errors=False
+    ):
+        return self._response
+
+
+def match_result(name="HassTimerStatus"):
+    return types.SimpleNamespace(
+        intent=types.SimpleNamespace(name=name),
+        entities={},
+        unmatched_entities=[],
+    )
+
+
+def run_probe(entity, text="what timers are set"):
+    chat_log = FakeChatLog()
+    try:
+        return (
+            asyncio.run(entity._async_answer_locally(user_input(text), chat_log)),
+            chat_log,
+        )
+    finally:
+        _DEFAULT_AGENT_HOLDER["default_agent"] = None
+
+
+def test_probe_answers_strict_match_without_the_model():
+    """A strict local match is answered by HA itself, with no model call."""
+    entity = make_entity(FakeCompletions([]))
+    response = ProbeResponse(speech="1 minute and 30 seconds left.")
+    match = match_result()
+    agent = FakeDefaultAgent([match], response)
+    _DEFAULT_AGENT_HOLDER["default_agent"] = agent
+    result, chat_log = run_probe(entity)
+
+    assert result is not None, "probe fell through to the model"
+    assert result.response is response
+    assert agent.strict_seen is True
+    # The whole ranked list is processed, and no-targets answers are kept
+    # (discard_no_targets=False), as measured 2026-12-02.
+    assert agent.processed == [([match], False)]
+    assert chat_log.assistant_contents[0].content == "1 minute and 30 seconds left."
+    assert (
+        chat_log.assistant_contents[0].agent_id
+        == "conversation.extended_openai_conversation_3"
+    )
+    assert entity.client.chat.completions.calls == [], "the model was called"
+
+
+def test_probe_falls_through_when_nothing_matches():
+    """No match -> None, and nothing is processed."""
+    entity = make_entity(FakeCompletions([]))
+    agent = FakeDefaultAgent([], ProbeResponse())
+    _DEFAULT_AGENT_HOLDER["default_agent"] = agent
+    result, _ = run_probe(entity, "zzz qqq")
+
+    assert result is None
+    assert agent.processed == []
+
+
+def test_probe_leaves_media_search_to_the_model():
+    """A media-search match is excluded before processing, deliberately."""
+    entity = make_entity(FakeCompletions([]))
+    agent = FakeDefaultAgent([match_result("HassMediaSearchAndPlay")], ProbeResponse())
+    _DEFAULT_AGENT_HOLDER["default_agent"] = agent
+    result, _ = run_probe(entity, "play some music")
+
+    assert result is None
+    assert agent.processed == []
+
+
+def test_probe_keeps_a_no_valid_targets_answer():
+    """A NO_VALID_TARGETS response is kept, not handed back to the model.
+
+    This is where the probe part company with HA 2026.12's native
+    async_handle_intents(), which discards those responses.
+    """
+    entity = make_entity(FakeCompletions([]))
+    response = ProbeResponse(
+        speech="I couldn't find any lights.", error_code="no_valid_targets"
+    )
+    agent = FakeDefaultAgent([match_result("HassTurnOff")], response)
+    _DEFAULT_AGENT_HOLDER["default_agent"] = agent
+    result, _ = run_probe(entity, "turn off the lights")
+
+    assert result is not None
+    assert result.response is response
+
+
+def test_probe_falls_back_when_core_lacks_the_2026_12_api():
+    """On an older core the probe raises; _async_answer_locally swallows it
+    and the model answers. Pins the docstring promise that a core change
+    cannot turn a voice turn into an error - and that a silently broken
+    probe is visible only as model latency, never as a crash."""
+    entity = make_entity(FakeCompletions([]))
+    agent = OldApiDefaultAgent(match_result(), ProbeResponse(speech="x"))
+    _DEFAULT_AGENT_HOLDER["default_agent"] = agent
+    result, _ = run_probe(entity)
+
+    assert result is None
+
+
 def main():
     tests = [
         test_content_only_stream,
@@ -765,6 +949,11 @@ def main():
         test_function_call_stream,
         test_length_finish_reason,
         test_usage_triggers_truncation,
+        test_probe_answers_strict_match_without_the_model,
+        test_probe_falls_through_when_nothing_matches,
+        test_probe_leaves_media_search_to_the_model,
+        test_probe_keeps_a_no_valid_targets_answer,
+        test_probe_falls_back_when_core_lacks_the_2026_12_api,
     ]
     for test in tests:
         test()

@@ -297,24 +297,45 @@ class ExtendedOpenAIAgentEntity(
         user_input: ConversationInput,
         chat_log: ChatLog,
     ) -> ConversationResult | None:
-        """Strict local match, processed and kept; see _async_answer_locally."""
+        """Strict local match, processed and kept; see _async_answer_locally.
+
+        The two private names are pinned to HA 2026.12: recognition returns a
+        ranked list (``async_recognize_intents``, plural) and processing goes
+        through ``_async_process_intent_results`` with ``discard_no_targets``.
+        HA 2026.11's singular ``async_recognize_intent`` and the
+        ``discard_match_errors`` keyword are gone there, and calling them used
+        to raise into the ``except Exception`` below, which silently sent every
+        agent-bound turn to the model (found 2026-12-25). Ceiling: if core
+        renames these again the probe degrades the same silent way — grep this
+        method once per HA upgrade; the call shapes are pinned in
+        tests/test_conversation_streaming.py.
+        """
         default_agent = get_agent_manager(self.hass).default_agent
         if default_agent is None:
             return None
-        result = await default_agent.async_recognize_intent(
+        results = await default_agent.async_recognize_intents(
             user_input, strict_intents_only=True
         )
-        if result is None or result.intent.name == INTENT_MEDIA_SEARCH_AND_PLAY:
+        results = [
+            result
+            for result in results
+            if result.intent.name != INTENT_MEDIA_SEARCH_AND_PLAY
+            and not self._is_unmatched_person_zone_query(result)
+        ]
+        if not results:
             return None
-        response = await default_agent._async_process_intent_result(  # noqa: SLF001
-            result, user_input, chat_log, discard_match_errors=False
+        # discard_no_targets=False keeps a NO_VALID_TARGETS answer — HA's own
+        # wording — instead of handing it back to the model, as measured
+        # 2026-12-02; the native async_handle_intents discards those.
+        response = await default_agent._async_process_intent_results(  # noqa: SLF001
+            results, user_input, chat_log, discard_no_targets=False
         )
         if response.error_code is intent.IntentResponseErrorCode.NO_INTENT_MATCH:
             return None
         _LOGGER.debug(
             "Answered %r locally with %s, no model call",
             user_input.text,
-            result.intent.name,
+            results[0].intent.name,
         )
         chat_log.async_add_assistant_content_without_tools(
             AssistantContent(
@@ -325,6 +346,37 @@ class ExtendedOpenAIAgentEntity(
         return ConversationResult(
             response=response, conversation_id=chat_log.conversation_id
         )
+
+    def _is_unmatched_person_zone_query(self, result: Any) -> bool:
+        """Skip HassGetState person queries that steal 'who is ...' questions.
+
+        HA's built-in ``who is [<in>] [<the>] {zone:state}`` template treats
+        ``{zone}`` as a wildcard, so general questions like "Who is the
+        President of the United States?" match ``HassGetState(domain="person")``
+        and answer "Not any" (or ``NO_VALID_TARGETS`` when no person is
+        exposed) instead of reaching the model. Only keep the match local when
+        at least one person is exposed and the state slot is a real zone.
+        """
+        if result.intent.name != intent.INTENT_GET_STATE:
+            return False
+        entities = getattr(result, "entities", None) or {}
+        domain_entity = entities.get("domain")
+        if domain_entity is None or domain_entity.value != "person":
+            return False
+        has_exposed_person = any(
+            async_should_expose(self.hass, conversation.DOMAIN, entity_id)
+            for entity_id in self.hass.states.async_entity_ids("person")
+        )
+        if not has_exposed_person:
+            return True
+        state_entity = entities.get("state")
+        if state_entity is None or not isinstance(state_entity.value, str):
+            return False
+        known_zones = {"home", "not_home", "away"}
+        for zone_state in self.hass.states.async_all("zone"):
+            known_zones.add(zone_state.object_id.casefold())
+            known_zones.add(zone_state.name.casefold())
+        return state_entity.value.casefold() not in known_zones
 
     async def _async_handle_message(
         self,
