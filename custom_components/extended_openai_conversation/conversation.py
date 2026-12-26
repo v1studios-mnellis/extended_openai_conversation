@@ -297,26 +297,45 @@ class ExtendedOpenAIAgentEntity(
         user_input: ConversationInput,
         chat_log: ChatLog,
     ) -> ConversationResult | None:
-        """Strict local match, processed and kept; see _async_answer_locally."""
+        """Strict local match, processed and kept; see _async_answer_locally.
+
+        The two private names are pinned to HA 2026.12: recognition returns a
+        ranked list (``async_recognize_intents``, plural) and processing goes
+        through ``_async_process_intent_results`` with ``discard_no_targets``.
+        HA 2026.11's singular ``async_recognize_intent`` and the
+        ``discard_match_errors`` keyword are gone there, and calling them used
+        to raise into the ``except Exception`` below, which silently sent every
+        agent-bound turn to the model (found 2026-12-25). Ceiling: if core
+        renames these again the probe degrades the same silent way — grep this
+        method once per HA upgrade; the call shapes are pinned in
+        tests/test_conversation_streaming.py.
+        """
         default_agent = get_agent_manager(self.hass).default_agent
         if default_agent is None:
             return None
-        result = await default_agent.async_recognize_intent(
+        results = await default_agent.async_recognize_intents(
             user_input, strict_intents_only=True
         )
-        if result is None or result.intent.name == INTENT_MEDIA_SEARCH_AND_PLAY:
+        results = [
+            result
+            for result in results
+            if result.intent.name != INTENT_MEDIA_SEARCH_AND_PLAY
+            and not self._is_unmatched_person_zone_query(result)
+        ]
+        if not results:
             return None
-        if self._is_unmatched_person_zone_query(result):
-            return None
-        response = await default_agent._async_process_intent_result(  # noqa: SLF001
-            result, user_input, chat_log, discard_match_errors=False
+        # discard_no_targets=False keeps a NO_VALID_TARGETS answer — HA's own
+        # wording — instead of handing it back to the model, as measured
+        # 2026-12-02; the native async_handle_intents discards those.
+        response = await default_agent._async_process_intent_results(  # noqa: SLF001
+            results, user_input, chat_log, discard_no_targets=False
         )
         if response.error_code is intent.IntentResponseErrorCode.NO_INTENT_MATCH:
             return None
         _LOGGER.debug(
             "Answered %r locally with %s, no model call",
             user_input.text,
-            result.intent.name,
+            results[0].intent.name,
         )
         chat_log.async_add_assistant_content_without_tools(
             AssistantContent(
