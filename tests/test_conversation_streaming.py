@@ -554,6 +554,77 @@ def streamed_text(chat_log):
 # --------------------------------------------------------------------------
 
 
+def test_native_tool_call_text_is_not_spoken():
+    """A leaked native tool-call block is cut from the spoken and final text.
+
+    The marker arrives split across chunks, and an ordinary "<" earlier in the
+    answer must survive the holdback."""
+    completions = FakeCompletions(
+        [
+            [
+                text("2 <"),
+                text(" 3. Sure. <tool"),
+                text("_call>\n<function=execute_services>"),
+                text("\n<parameter=list>[]</parameter>\n</function>\n</tool_call>"),
+                text(None, finish_reason="stop"),
+            ]
+        ]
+    )
+    entity = make_entity(completions)
+    chat_log = FakeChatLog()
+
+    query_response = asyncio.run(
+        entity.query(user_input(), [{"role": "user", "content": "?"}], [], 0, chat_log)
+    )
+
+    assert streamed_text(chat_log) == "2 < 3. Sure. "
+    assert "tool_call" not in streamed_text(chat_log)
+    assert query_response.message.content == "2 < 3. Sure. "
+    assert query_response.message.tool_calls is None
+    print("ok - leaked tool-call text cut from stream and final answer")
+
+
+def test_pure_native_tool_call_text_gets_honest_reply():
+    """When the whole answer was a leaked tool-call block, say something honest."""
+    completions = FakeCompletions(
+        [
+            [
+                text("<tool_call>\n<function=execute_services>"),
+                text("\n<parameter=list>[{\"domain\": \"light\"}]</parameter>"),
+                text("\n</function>\n</tool_call>"),
+                text(None, finish_reason="stop"),
+            ]
+        ]
+    )
+    entity = make_entity(completions)
+    chat_log = FakeChatLog()
+
+    query_response = asyncio.run(
+        entity.query(user_input(), [{"role": "user", "content": "?"}], [], 0, chat_log)
+    )
+
+    assert streamed_text(chat_log) == ""
+    assert query_response.message.content == "Sorry, I couldn't do that."
+    print("ok - pure leaked tool-call answer replaced with an honest reply")
+
+
+def test_stream_ending_mid_marker_is_clean():
+    """A stream that stops inside the marker leaves no dangling prefix."""
+    completions = FakeCompletions(
+        [[text("Done<tool_"), text(None, finish_reason="stop")]]
+    )
+    entity = make_entity(completions)
+    chat_log = FakeChatLog()
+
+    query_response = asyncio.run(
+        entity.query(user_input(), [{"role": "user", "content": "?"}], [], 0, chat_log)
+    )
+
+    assert streamed_text(chat_log) == "Done"
+    assert query_response.message.content == "Done"
+    print("ok - stream ending mid-marker leaves no dangling prefix")
+
+
 def test_content_only_stream():
     """A plain answer is streamed once and rebuilt into the response."""
     completions = FakeCompletions(
@@ -813,11 +884,21 @@ class ProbeResponse:
 class FakeDefaultAgent:
     """The HA 2026.12 DefaultAgent surface the probe calls (plural, ranked)."""
 
-    def __init__(self, results, response):
+    def __init__(self, results, response, trigger_result=None, trigger_response=None):
         self._results = results
         self._response = response
+        self._trigger_result = trigger_result
+        self._trigger_response = trigger_response
         self.strict_seen = None
         self.processed = []
+        self.trigger_checked = False
+
+    async def async_recognize_sentence_trigger(self, user_input):
+        self.trigger_checked = True
+        return self._trigger_result
+
+    async def _handle_trigger_result(self, result, user_input, chat_log):
+        return self._trigger_response
 
     async def async_recognize_intents(self, user_input, strict_intents_only=False):
         self.strict_seen = strict_intents_only
@@ -837,6 +918,9 @@ class OldApiDefaultAgent:
     def __init__(self, result, response):
         self._result = result
         self._response = response
+
+    async def async_recognize_sentence_trigger(self, user_input):
+        return None
 
     async def async_recognize_intent(self, user_input, strict_intents_only=False):
         return self._result
@@ -864,6 +948,31 @@ def run_probe(entity, text="what timers are set"):
         )
     finally:
         _DEFAULT_AGENT_HOLDER["default_agent"] = None
+
+
+def test_probe_answers_sentence_trigger_before_intents():
+    """An automation's sentence trigger wins, as it does in the default agent.
+
+    The kitchen timer ring-stop automation is only heard on the agent-bound
+    path if the probe checks triggers first; async_recognize_intents alone
+    does not include trigger sentences (found 2027-01-01)."""
+    entity = make_entity(FakeCompletions([]))
+    trigger = types.SimpleNamespace(matched_triggers={"a": object()})
+    agent = FakeDefaultAgent(
+        [match_result()],
+        ProbeResponse(speech="must not be used"),
+        trigger_result=trigger,
+        trigger_response="Stopped the timer.",
+    )
+    _DEFAULT_AGENT_HOLDER["default_agent"] = agent
+    result, _ = run_probe(entity, "stop the timer")
+
+    assert result is not None, "probe fell through to the model"
+    assert agent.trigger_checked is True
+    assert result.response.speech == "Stopped the timer."
+    # Intent recognition was never reached.
+    assert agent.processed == []
+    print("ok - sentence trigger answered locally before intent recognition")
 
 
 def test_probe_answers_strict_match_without_the_model():
@@ -944,11 +1053,15 @@ def test_probe_falls_back_when_core_lacks_the_2026_12_api():
 
 def main():
     tests = [
+        test_native_tool_call_text_is_not_spoken,
+        test_pure_native_tool_call_text_gets_honest_reply,
+        test_stream_ending_mid_marker_is_clean,
         test_content_only_stream,
         test_tool_calls_stream_and_assemble,
         test_function_call_stream,
         test_length_finish_reason,
         test_usage_triggers_truncation,
+        test_probe_answers_sentence_trigger_before_intents,
         test_probe_answers_strict_match_without_the_model,
         test_probe_falls_through_when_nothing_matches,
         test_probe_leaves_media_search_to_the_model,

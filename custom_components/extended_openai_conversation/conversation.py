@@ -76,6 +76,29 @@ from .helpers import get_function_executor
 
 _LOGGER = logging.getLogger(__name__)
 
+# Qwen-family models sometimes emit their native tool-call block as plain
+# answer text instead of as a structured tool call. Spoken, the Dot reads the
+# raw XML aloud (docs/log 2026-12-31, home-tools). Everything from this marker
+# on is cut from both the streamed and the final text; a structured tool call
+# in the same message still executes normally.
+NATIVE_TOOL_CALL_MARKER = "<tool_call>"
+
+
+def _cut_at_native_tool_call(text: str) -> tuple[str, bool]:
+    """Return text cut before the first native tool-call marker, and whether cut."""
+    index = text.find(NATIVE_TOOL_CALL_MARKER)
+    if index == -1:
+        return text, False
+    return text[:index], True
+
+
+def _strip_dangling_marker_prefix(text: str) -> str:
+    """Drop a trailing fragment that is a proper prefix of the marker (>= 2 chars)."""
+    for size in range(min(len(NATIVE_TOOL_CALL_MARKER) - 1, len(text)), 1, -1):
+        if NATIVE_TOOL_CALL_MARKER.startswith(text[-size:]):
+            return text[:-size]
+    return text
+
 
 class StreamedResponse:
     """Accumulate chat completion chunks into the response they replace."""
@@ -91,6 +114,33 @@ class StreamedResponse:
         self.tool_calls: dict[int, dict[str, Any]] = {}
         self.usage = None
         self.finish_reason: str | None = None
+        # Set once a native tool-call marker has been cut from the text.
+        self.cut_at_marker = False
+        # Tail held back because it could still grow into the marker across
+        # chunk boundaries; emitted once the next chunk proves otherwise.
+        self._pending = ""
+
+    def _filter_spoken(self, text: str) -> list[str]:
+        """Content fragments with any native tool-call block cut out."""
+        if self.cut_at_marker:
+            return []
+        text = self._pending + text
+        self._pending = ""
+        text, cut = _cut_at_native_tool_call(text)
+        if cut:
+            self.cut_at_marker = True
+            return [text] if text else []
+        hold = 0
+        for size in range(
+            min(len(NATIVE_TOOL_CALL_MARKER) - 1, len(text)), 0, -1
+        ):
+            if NATIVE_TOOL_CALL_MARKER.startswith(text[-size:]):
+                hold = size
+                break
+        if hold:
+            self._pending = text[len(text) - hold:]
+            text = text[: len(text) - hold]
+        return [text] if text else []
 
     def apply(self, chunk) -> list[str]:
         """Accumulate one chunk and return its content fragments."""
@@ -113,8 +163,8 @@ class StreamedResponse:
         delta = choice.delta
         fragments: list[str] = []
         if delta.content:
-            self.content.append(delta.content)
-            fragments.append(delta.content)
+            fragments = self._filter_spoken(delta.content)
+            self.content.extend(fragments)
 
         if delta.function_call is not None:
             self.function_call_name += delta.function_call.name or ""
@@ -137,9 +187,13 @@ class StreamedResponse:
 
     def build(self) -> ChatCompletion:
         """Rebuild the response the rest of this module reads."""
+        content = "".join(self.content) + self._pending
+        if not self.cut_at_marker:
+            # The stream can end mid-marker; a dangling prefix is not an answer.
+            content = _strip_dangling_marker_prefix(content)
         message: dict[str, Any] = {
             "role": "assistant",
-            "content": "".join(self.content) or None,
+            "content": content or None,
         }
         if self.function_call_name or self.function_call_arguments:
             message["function_call"] = {
@@ -313,6 +367,26 @@ class ExtendedOpenAIAgentEntity(
         default_agent = get_agent_manager(self.hass).default_agent
         if default_agent is None:
             return None
+
+        # The default agent checks automation sentence triggers before intent
+        # recognition (DefaultAgent._async_handle_message); mirror that order
+        # here or an automation's sentence is never seen on the agent-bound
+        # path (kitchen timer ring-stop, 2027-01-01). async_recognize_intents
+        # alone does not include trigger sentences.
+        if trigger_result := await default_agent.async_recognize_sentence_trigger(
+            user_input
+        ):
+            response_text = await default_agent._handle_trigger_result(  # noqa: SLF001
+                trigger_result, user_input, chat_log
+            )
+            response = intent.IntentResponse(
+                language=user_input.language or self.hass.config.language
+            )
+            response.async_set_speech(response_text)
+            return ConversationResult(
+                response=response, conversation_id=chat_log.conversation_id
+            )
+
         results = await default_agent.async_recognize_intents(
             user_input, strict_intents_only=True
         )
@@ -677,6 +751,15 @@ class ExtendedOpenAIAgentEntity(
             raise TokenLengthExceededError(
                 response.usage.completion_tokens if response.usage else max_tokens
             )
+
+        if (
+            streamed_response.cut_at_marker
+            and not message.tool_calls
+            and not (message.content or "").strip()
+        ):
+            # The whole answer was a leaked tool-call block and there is no
+            # structured call to execute; say something honest, not nothing.
+            message.content = "Sorry, I couldn't do that."
 
         return OpenAIQueryResponse(response=response, message=message)
 
