@@ -367,6 +367,26 @@ class ExtendedOpenAIAgentEntity(
         default_agent = get_agent_manager(self.hass).default_agent
         if default_agent is None:
             return None
+
+        # The default agent checks automation sentence triggers before intent
+        # recognition (DefaultAgent._async_handle_message); mirror that order
+        # here or an automation's sentence is never seen on the agent-bound
+        # path (kitchen timer ring-stop, 2027-01-01). async_recognize_intents
+        # alone does not include trigger sentences.
+        if trigger_result := await default_agent.async_recognize_sentence_trigger(
+            user_input
+        ):
+            response_text = await default_agent._handle_trigger_result(  # noqa: SLF001
+                trigger_result, user_input, chat_log
+            )
+            response = intent.IntentResponse(
+                language=user_input.language or self.hass.config.language
+            )
+            response.async_set_speech(response_text)
+            return ConversationResult(
+                response=response, conversation_id=chat_log.conversation_id
+            )
+
         results = await default_agent.async_recognize_intents(
             user_input, strict_intents_only=True
         )
