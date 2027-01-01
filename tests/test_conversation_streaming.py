@@ -554,6 +554,77 @@ def streamed_text(chat_log):
 # --------------------------------------------------------------------------
 
 
+def test_native_tool_call_text_is_not_spoken():
+    """A leaked native tool-call block is cut from the spoken and final text.
+
+    The marker arrives split across chunks, and an ordinary "<" earlier in the
+    answer must survive the holdback."""
+    completions = FakeCompletions(
+        [
+            [
+                text("2 <"),
+                text(" 3. Sure. <tool"),
+                text("_call>\n<function=execute_services>"),
+                text("\n<parameter=list>[]</parameter>\n</function>\n</tool_call>"),
+                text(None, finish_reason="stop"),
+            ]
+        ]
+    )
+    entity = make_entity(completions)
+    chat_log = FakeChatLog()
+
+    query_response = asyncio.run(
+        entity.query(user_input(), [{"role": "user", "content": "?"}], [], 0, chat_log)
+    )
+
+    assert streamed_text(chat_log) == "2 < 3. Sure. "
+    assert "tool_call" not in streamed_text(chat_log)
+    assert query_response.message.content == "2 < 3. Sure. "
+    assert query_response.message.tool_calls is None
+    print("ok - leaked tool-call text cut from stream and final answer")
+
+
+def test_pure_native_tool_call_text_gets_honest_reply():
+    """When the whole answer was a leaked tool-call block, say something honest."""
+    completions = FakeCompletions(
+        [
+            [
+                text("<tool_call>\n<function=execute_services>"),
+                text("\n<parameter=list>[{\"domain\": \"light\"}]</parameter>"),
+                text("\n</function>\n</tool_call>"),
+                text(None, finish_reason="stop"),
+            ]
+        ]
+    )
+    entity = make_entity(completions)
+    chat_log = FakeChatLog()
+
+    query_response = asyncio.run(
+        entity.query(user_input(), [{"role": "user", "content": "?"}], [], 0, chat_log)
+    )
+
+    assert streamed_text(chat_log) == ""
+    assert query_response.message.content == "Sorry, I couldn't do that."
+    print("ok - pure leaked tool-call answer replaced with an honest reply")
+
+
+def test_stream_ending_mid_marker_is_clean():
+    """A stream that stops inside the marker leaves no dangling prefix."""
+    completions = FakeCompletions(
+        [[text("Done<tool_"), text(None, finish_reason="stop")]]
+    )
+    entity = make_entity(completions)
+    chat_log = FakeChatLog()
+
+    query_response = asyncio.run(
+        entity.query(user_input(), [{"role": "user", "content": "?"}], [], 0, chat_log)
+    )
+
+    assert streamed_text(chat_log) == "Done"
+    assert query_response.message.content == "Done"
+    print("ok - stream ending mid-marker leaves no dangling prefix")
+
+
 def test_content_only_stream():
     """A plain answer is streamed once and rebuilt into the response."""
     completions = FakeCompletions(
@@ -944,6 +1015,9 @@ def test_probe_falls_back_when_core_lacks_the_2026_12_api():
 
 def main():
     tests = [
+        test_native_tool_call_text_is_not_spoken,
+        test_pure_native_tool_call_text_gets_honest_reply,
+        test_stream_ending_mid_marker_is_clean,
         test_content_only_stream,
         test_tool_calls_stream_and_assemble,
         test_function_call_stream,
